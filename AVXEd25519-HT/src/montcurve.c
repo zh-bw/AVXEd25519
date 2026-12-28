@@ -36,23 +36,18 @@ static void mon_cswap(ProPoint *p, ProPoint *q, const __m256i b)
     mpi29_cswap_avx2(p->z, q->z, c);
 }
 
-// xR = k * xP
-// only computes the x-coordinate of R = k * P.
-// Return (X1 Z1), (X2 Z2) after the ladder step, (Q1, Q2) <- MonLadder(P)
 void mon_mul_varbase(ProPoint *q1, ProPoint *q2, const __m256i *k, const __m256i *x)
 {
-    ProPoint p1, p2;
-    __m256i b, s = VZERO, kp[8];
+    __m256i kp[8];
+    prune_scalar(kp, k);
+    mon_ladder(q1, q2, kp, x);
+}
 
+void mon_ladder(ProPoint *q1, ProPoint *q2, const __m256i *k, const __m256i *x)
+{
+    ProPoint p1, p2;
+    __m256i b, s = VZERO;
     int i;
-    const __m256i t0 = VSET164(0xFFFFFFF8UL);
-    const __m256i t1 = VSET164(0x7FFFFFFFUL);
-    const __m256i t2 = VSET164(0x40000000UL);
-    // prune scalar k
-    for(i = 0; i < 8; i++) kp[i] = k[i];
-    kp[0] = VAND(kp[0], t0);
-    kp[7] = VAND(kp[7], t1);
-    kp[7] = VOR(kp[7], t2);
 
     // initialize ladder
     for(i = 0; i < NWORDS; i++)
@@ -66,7 +61,7 @@ void mon_mul_varbase(ProPoint *q1, ProPoint *q2, const __m256i *k, const __m256i
     // ladder loop, from msb to lsb
     for (i = 254; i >= 0; i--)
     {
-        b = kp[i >> 5];
+        b = k[i >> 5];
         b = VSHR(b, i&31);
         s = VXOR(s, b);
         mon_cswap(&p1, &p2, s);

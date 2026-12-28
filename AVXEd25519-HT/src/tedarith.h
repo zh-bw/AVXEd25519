@@ -41,11 +41,13 @@ void ted_pro_add(ProPoint *r, ProPoint *p, ProPoint *q);
 void ted_dbl(ExtPoint *r, ExtPoint *p);
 void ted_Z1_add(ProPoint *r, ProPoint *a, ProPoint *b);
 
-// scalar multiplication
+// Standalone multipliers preserve the original scalar pruning.
 void ted_mul_varbase(ProPoint *r, ProPoint *p, const __m256i *k);
 void ted_mul_fixbase(ProPoint *r, const __m256i *k);
 
-// double scalar multiplication
+// Four independent Ed25519 verification products [s]B - [k]p.
+// Supply a decoded point and public 0 <= s,k < L in each lane. Scalars use
+// eight little-endian 32-bit words. The caller checks s and reduces the hash k.
 void ted_sep_double_scalar_mul(ProPoint *r, ProPoint *p, const __m256i *s, const __m256i *k);
 void ted_jsf_double_scalar_mul(ProPoint *r, ProPoint *p, const __m256i *s, const __m256i *k);
 void ted_naf_double_scalar_mul(ProPoint *r, ProPoint *p, const __m256i *s, const __m256i *k);

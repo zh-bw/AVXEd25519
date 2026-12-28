@@ -16,7 +16,7 @@ static void ted_ext_initialize(ExtPoint *p)
     mpi29_ini_to_one_avx2(p->h);
 }
 
-// initialize a protective point to [0, 1, 1]
+// initialize a projective point to [0, 1, 1]
 static void ted_pro_initialize(ProPoint *p)
 {
   mpi29_ini_to_zero_avx2(p->x);
@@ -141,8 +141,8 @@ void ted_Z1_add(ProPoint *r, ProPoint *a, ProPoint *b)
   mpi29_gfp_mul_avx2(r->z, t5, t6);   // Z3 = F*G
 }
 
-// convert 256-bit scalar to 64-bit 4 * nibble
-void ted_conv_scalar_to_nibble(__m256i *e, __m256i *k)
+// Recode a 255-bit scalar into 64 signed radix-16 digits.
+void ted_conv_scalar_to_nibble(__m256i *e, const __m256i *k)
 {
   int i;
     const __m256i eight = VSET164(8);
@@ -170,8 +170,9 @@ void ted_conv_scalar_to_nibble(__m256i *e, __m256i *k)
       e[i] = VSUB(e[i], VSHL(carry, 4));
       e[i] = VAND(e[i], vmask8);
     }
-    e[63] = VADD(e[63], carry);
-    e[63] = VAND(e[63], vmask8);
+    // Bit 255 is outside the scalar representation. Keep the final index
+    // in [0,8] even if the caller supplied an out-of-range high word.
+    e[63] = VADD(VAND(e[63], VSET164(7)), carry);
 }
 
 // convert the coordinate from 4*64 to 9*29
@@ -393,24 +394,14 @@ void table_query_wB(ProPoint *r, __m256i b)
   mpi29_cswap_avx2(r->z, t, bsign);
 }
 
-// R = k*B
-void ted_mul_fixbase(ProPoint *r, const __m256i *k)
+// Multiply by the supplied scalar without applying key-generation pruning.
+static void ted_mul_fixbase_raw(ProPoint *r, const __m256i *k)
 {
   ExtPoint h;
-  __m256i e[64], kp[8];
-  const __m256i t0 = VSET164(0xFFFFFFF8U);
-  const __m256i t1 = VSET164(0x7FFFFFFFU);
-  const __m256i t2 = VSET164(0x40000000U);
+  __m256i e[64];
   int i;
-  // prune k
-  for (i = 0; i < 8; i++) kp[i] = k[i];
-  kp[0] = VAND(kp[0], t0);
-  kp[7] = VAND(kp[7], t1);
-  kp[7] = VOR(kp[7], t2);
-
-  ted_conv_scalar_to_nibble(e, kp);
-  ted_ext_initialize(&h);        
-
+  ted_conv_scalar_to_nibble(e, k);
+  ted_ext_initialize(&h);
 
   // for odd i
   for (i = 1; i < 64; i += 2)
@@ -437,7 +428,12 @@ void ted_mul_fixbase(ProPoint *r, const __m256i *k)
   mpi29_copy_avx2(r->z, h.z);
 }
 
-
+void ted_mul_fixbase(ProPoint *r, const __m256i *k)
+{
+  __m256i kp[8];
+  prune_scalar(kp, k);
+  ted_mul_fixbase_raw(r, kp);
+}
 
 void ted_ext_to_pro(ProPoint *r, ExtPoint *p)
 {
@@ -466,24 +462,27 @@ void ted_pro_to_aff(AffPoint *r, ProPoint *p)
   mpi29_gfp_mul_avx2(r->y, t, p->y); // y = Y/Z
 }
 
-// sqrt(-486664) mod p in radix^29
-uint32_t sqrt486664[NWORDS] = {0x1FFFFFEC, 0x1FFFFFFF, 0x1FFFFFFF, 0x1FFFFFFF, 
-                               0x1FFFFFFF, 0x1FFFFFFF, 0x1FFFFFFF, 0x1FFFFFFF, 0x007FFFFF};
+// Montgomery model B*v^2 = u^3 + 486662*u^2 + u, with B = -486664.
+// The scale is -1 mod p, so v = -u/x and x = -u/v.
+static const uint32_t mont_scale[NWORDS] = {
+  0x1FFFFFEC, 0x1FFFFFFF, 0x1FFFFFFF, 0x1FFFFFFF, 0x1FFFFFFF,
+  0x1FFFFFFF, 0x1FFFFFFF, 0x1FFFFFFF, 0x007FFFFF
+};
 
 // convert both x and y in affine coordinate (Xt, Yt, Zt) -> (Xm, Ym, Zm)
 void conv_ted_to_mon(ProPoint *r, ProPoint *p)
 {
   __m256i t1[NWORDS];
-  __m256i sqrt486664_vec[NWORDS];
+  __m256i scale_vec[NWORDS];
   int i;
-  for (i = 0; i < NWORDS; i++) sqrt486664_vec[i] = VSET164(sqrt486664[i]); 
+  for (i = 0; i < NWORDS; i++) scale_vec[i] = VSET164(mont_scale[i]);
   
   mpi29_gfp_add_avx2(t1, p->z, p->y); // t1 = zt + yt
   mpi29_gfp_mul_avx2(r->x, t1, p->x); // xm = (zt+yt)*xt
   mpi29_gfp_mul_avx2(t1, t1, p->z);   // t1 = (zt+yt)*zt
-  mpi29_gfp_mul_avx2(r->y, t1, sqrt486664_vec);  // ym = sqrt(-486664) * (zt+yt)*zt
+  mpi29_gfp_mul_avx2(r->y, t1, scale_vec);  // ym = - (zt+yt)*zt
   mpi29_gfp_sbc_avx2(t1, p->z, p->y); // t1 = zt - yt
-  mpi29_gfp_mul_avx2(r->z, t1, p->x); // yt = (zt-yt)*xt
+  mpi29_gfp_mul_avx2(r->z, t1, p->x); // zm = (zt-yt)*xt
 }
 
 // convert point on MontCurve to TedCurve (Um, Vm, Zm) -> (Xt, Yt, Zt)
@@ -491,13 +490,13 @@ void conv_mon_to_ted(ProPoint *r, ProPoint *p)
 {
   __m256i t1[NWORDS], t2[NWORDS], t3[NWORDS];
 
-  __m256i sqrt486664_vec[NWORDS];
+  __m256i scale_vec[NWORDS];
   int i;
-  for (i = 0; i < NWORDS; i++) sqrt486664_vec[i] = VSET164(sqrt486664[i]);  
+  for (i = 0; i < NWORDS; i++) scale_vec[i] = VSET164(mont_scale[i]);
   mpi29_gfp_add_avx2(t1, p->x, p->z);       // t1 = U+Z
   mpi29_gfp_mul_avx2(t2, t1, p->z);
   mpi29_gfp_mul_avx2(t2, t2, p->x);
-  mpi29_gfp_mul_avx2(r->x, t2, sqrt486664_vec); // Xt = sqrt(-486664) * U*Z * (U+Z)
+  mpi29_gfp_mul_avx2(r->x, t2, scale_vec); // Xt = - U*Z * (U+Z)
   mpi29_gfp_mul_avx2(t2, p->y, p->z);       // t2 = V*Z         
   mpi29_gfp_mul_avx2(r->z, t2, t1);         // Zt = V*Z*(U+Z)
   mpi29_gfp_sbc_avx2(t1, p->x, p->z);       // t1 = U-Z
@@ -544,8 +543,23 @@ void point_recovery(ProPoint *r, AffPoint *h, ProPoint *q1, ProPoint *q2)
   mpi29_copy_avx2(r->z, z);
 }
 
+// Carry folding can represent field zero as either 0 or p = 2^255 - 19.
+static __m256i field_zero_mask(const __m256i *z)
+{
+  __m256i a[NWORDS];
+  mpi29_copy_avx2(a, z);
+  mpi29_gfp_canonic_avx2(a);
+  __m256i nonzero = a[0];
+  __m256i diff = VXOR(a[0], VSET164(MASK29 - 18));
+  for (int i = 1; i < NWORDS; i++) {
+    nonzero = VOR(nonzero, a[i]);
+    diff = VOR(diff, VXOR(a[i], VSET164(i == NWORDS - 1 ? MASK23 : MASK29)));
+  }
+  return VOR(_mm256_cmpeq_epi64(nonzero, VZERO), _mm256_cmpeq_epi64(diff, VZERO));
+}
+
 // R = k*P, R, P are points on TedCurve in projective form (x, y, z)
-void ted_mul_varbase(ProPoint *r, ProPoint *p, const __m256i *k)
+static void ted_mul_varbase_raw(ProPoint *r, ProPoint *p, const __m256i *k)
 {
   // convert Ted to Mon in affine point
   ProPoint h;
@@ -560,11 +574,40 @@ void ted_mul_varbase(ProPoint *r, ProPoint *p, const __m256i *k)
   mpi29_gfp_mul_avx2(a.y, t, h.y); // v = ym/zm
 
   ProPoint q1, q2, q3;
-  mon_mul_varbase(&q1, &q2, k, a.x); // (Q1, Q2) <- MonLadder(P)
+  mon_ladder(&q1, &q2, k, a.x); // (Q1, Q2) <- MonLadder(P)
   // Point recovery on Mon Curve
   point_recovery(&q3, &a, &q1, &q2);
-  // Convert Mon -> Ted
-  conv_mon_to_ted(r, &q3);
+  // Algorithm 6, lines 1-2. For order-L points these masks select
+  // k = 0 and k = L-1. Test the ladder outputs so the rule also works
+  // when the input point has a different order.
+  const __m256i identity = field_zero_mask(q1.z);  // [k]P = O
+  const __m256i inverse = field_zero_mask(q2.z);   // [k+1]P = O
+  if (is_all_zero(VOR(identity, inverse))) {
+    conv_mon_to_ted(r, &q3);
+    return;
+  }
+
+  // Recovery is undefined in the exceptional lanes. Replace only those
+  // lanes, retaining the ordinary result for the other points in the batch.
+  conv_mon_to_ted(&h, &q3);
+  ProPoint neg = *p, neutral;
+  mpi29_gfp_neg_avx2(neg.x);
+  ted_pro_initialize(&neutral);
+  for (int i = 0; i < NWORDS; i++) {
+    h.x[i] = _mm256_blendv_epi8(h.x[i], neg.x[i], inverse);
+    h.y[i] = _mm256_blendv_epi8(h.y[i], neg.y[i], inverse);
+    h.z[i] = _mm256_blendv_epi8(h.z[i], neg.z[i], inverse);
+    r->x[i] = _mm256_blendv_epi8(h.x[i], neutral.x[i], identity);
+    r->y[i] = _mm256_blendv_epi8(h.y[i], neutral.y[i], identity);
+    r->z[i] = _mm256_blendv_epi8(h.z[i], neutral.z[i], identity);
+  }
+}
+
+void ted_mul_varbase(ProPoint *r, ProPoint *p, const __m256i *k)
+{
+  __m256i kp[8];
+  prune_scalar(kp, k);
+  ted_mul_varbase_raw(r, p, kp);
 }
 
 /**
@@ -585,12 +628,12 @@ void ted_sep_double_scalar_mul(ProPoint *r, ProPoint *p, const __m256i *s, const
   mpi29_copy_avx2(h.y, p->y);
   mpi29_copy_avx2(h.z, p->z);
   // p1 = s*B
-  ted_mul_fixbase(&p1, s);
+  ted_mul_fixbase_raw(&p1, s);
 
   // Convert A to -A, (x, y, z) -> (-x, y, z)
   mpi29_gfp_neg_avx2(h.x);
   // p2 = k*(-A)
-  ted_mul_varbase(&p2, &h, k);
+  ted_mul_varbase_raw(&p2, &h, k);
 
   ted_pro_add(r, &p1, &p2);
 }
@@ -917,7 +960,7 @@ void compute_duiftable_A(ProPoint *table, ProPoint *p)
 /**
  * @brief Double scalar multiplication using JSF and AVX2.
  *
- * Computes `r = s*B + k*p` using AVX2 instructions.
+ * Computes `r = s*B - k*p` using AVX2 instructions.
  *
  * @param[out] r  Resulting point.
  * @param[in]  p  Input point.
@@ -929,36 +972,12 @@ void ted_jsf_double_scalar_mul(ProPoint *r, ProPoint *p, const __m256i *s, const
   ExtPoint h;
   JSFResult_avx2 j;
   __m256i d;
-  uint32_t half[NWORDS] = {0x1FFFFFF7, 0x1FFFFFFF, 0x1FFFFFFF, 0x1FFFFFFF, 0x1FFFFFFF, 0x1FFFFFFF, 0x1FFFFFFF, 0x1FFFFFFF, 0x003FFFFF};
-  __m256i half_vec[NWORDS], zero_vec[NWORDS];
-  uint32_t zero[NWORDS] = {0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0};
   const __m256i three = VSET164(3);
-  const __m256i t0 = VSET164(0xFFFFFFF8U);
-  const __m256i t1 = VSET164(0x7FFFFFFFU);
-  const __m256i t2 = VSET164(0x40000000U);
-  __m256i VMASK8 = VSET164(mask8);
-  __m256i sp[8], kp[8];
+  const __m256i VMASK8 = VSET164(mask8);
   int i;
 
-  for (i = 0; i < 8; i++)
-  {
-    sp[i] = s[i];
-    kp[i] = k[i];
-  }
-  // prune the scalar
-  kp[0] = VAND(kp[0], t0);
-  kp[7] = VAND(kp[7], t1);
-  kp[7] = VOR(kp[7], t2);
+  JSF_conv(&j, s, k);
 
-  sp[0] = VAND(sp[0], t0);
-  sp[7] = VAND(sp[7], t1);
-  sp[7] = VOR(sp[7], t2);
-  
-  JSF_conv(&j, sp, kp);
-
-  for (i = 0; i < NWORDS; i++) half_vec[i] = VSET164(half[i]);
-  for (i = 0; i < NWORDS; i++) zero_vec[i] = VSET164(zero[i]);
-  
   // create table
   ProPoint t[4], lut[5];
   compute_proT(t, p);
@@ -966,7 +985,7 @@ void ted_jsf_double_scalar_mul(ProPoint *r, ProPoint *p, const __m256i *s, const
 
   // table query
   ted_ext_initialize(&h);
-  for (i = 255; i >= 0; i--)
+  for (i = j.length - 1; i >= 0; i--)
   {
     ted_dbl(&h, &h);
     d = VMUL(three, j.k0[i]);
@@ -986,7 +1005,7 @@ void ted_jsf_double_scalar_mul(ProPoint *r, ProPoint *p, const __m256i *s, const
 /**
  * @brief Double scalar multiplication using NAF and AVX2.
  *
- * Computes `r = s*B + k*p` using AVX2 instructions.
+ * Computes `r = s*B - k*p` using AVX2 instructions.
  *
  * @param[out] r  Resulting point.
  * @param[in]  p  Input point.
@@ -997,28 +1016,9 @@ void ted_naf_double_scalar_mul(ProPoint *r, ProPoint *p, const __m256i *s, const
 {
   ExtPoint h;
   NAFResult_avx2 n;
-  uint32_t half[NWORDS] = {0x1FFFFFF7, 0x1FFFFFFF, 0x1FFFFFFF, 0x1FFFFFFF, 0x1FFFFFFF, 0x1FFFFFFF, 0x1FFFFFFF, 0x1FFFFFFF, 0x003FFFFF};
-  __m256i half_vec[NWORDS], zero_vec[NWORDS];
-  uint32_t zero[NWORDS] = {0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0};
-
-  __m256i sp[8], kp[8];
   int max_len, i;
-  const __m256i t0 = VSET164(0xFFFFFFF8U);
-  const __m256i t1 = VSET164(0x7FFFFFFFU);
-  const __m256i t2 = VSET164(0x40000000U);
-  for (i = 0; i < 8; i++)
-  {
-    sp[i] = s[i];
-    kp[i] = k[i];
-  }
-  // prune the scalar
-  kp[0] = VAND(kp[0], t0); kp[7] = VAND(kp[7], t1); kp[7] = VOR(kp[7], t2);
-  sp[0] = VAND(sp[0], t0); sp[7] = VAND(sp[7], t1); sp[7] = VOR(sp[7], t2);
 
-  for (i = 0; i < NWORDS; i++) half_vec[i] = VSET164(half[i]);
-  for (i = 0; i < NWORDS; i++) zero_vec[i] = VSET164(zero[i]);
-
-  NAF_conv(&n, sp, kp);
+  NAF_conv(&n, s, k);
 
   // compute table for variable point 
   ProPoint t[8], lut[9];
@@ -1095,7 +1095,7 @@ static const DuifPoint precomp_B[33] =
     },
     // 9B
     {
-    { 0xCD9733C55354318E, 0x3284F37A8DE2362C, 0xE75919E4E3437ADA, 0x5A5CF699C56EBFAC },
+    { 0xCD9733C55354318E, 0xD3284F37A8DE2362, 0xE75919E4E3437ADA, 0x5A5CF699C56EBFAC },
     { 0xF9B710BF01CEC032, 0x4C5040DB7A9020CD, 0xCB65E30473AF5822, 0x24E02D28FD6E4E47 },
     { 0x835A745FC822D784, 0x717FC1F4538CE917, 0x557B7E14C9EA678B, 0x79E0B9010D804583 },
     },
@@ -1115,7 +1115,7 @@ static const DuifPoint precomp_B[33] =
     {
     { 0x9267660189E7F550, 0x432461468C4E1236, 0x96DEDEFD60F96A68, 0x30F1148BF896F395 },
     { 0x0205E6C32346677C, 0x69C14DD2154C886B, 0xBA84180403D928C9, 0x61DAE6A10C682F5F },
-    { 0x72ECD3B17CDE85A8, 0x759C57A71B9FEF77, 0x01972D3EC9EB2138, 0x288EB09085726C21 },
+    { 0x2ECD3B17CDE85A8B, 0x759C57A71B9FEF77, 0x01972D3EC9EB2138, 0x288EB09085726C21 },
     },
     // 17B
     {
@@ -1127,7 +1127,7 @@ static const DuifPoint precomp_B[33] =
     {
     { 0xE9BBBD9E36E34D0C, 0xEF7D5913B7C4FB0B, 0xA2B28E7BDA9D0B5A, 0x6E4D28EF1A7F4FDB },
     { 0x9A42A364323A089A, 0x3E9AD76E877E6424, 0x7FC9CD3B03395199, 0x50CB31A4BEDAF36B },
-    { 0xFA8878E7BCF8872A, 0xFFEEEED50F32C28A, 0x84E1D38B880A113B, 0x6402281E304111DD },
+    { 0xFA8878E7BCF8872A, 0xFFEEED50F32C28AD, 0x84E1D38B880A113B, 0x6402281E304111DD },
     },
     // 21B
     {
@@ -1223,7 +1223,7 @@ static const DuifPoint precomp_B[33] =
     {
     { 0x244970F33BC84C47, 0x80EACA878E2E6B91, 0xF1D840CD72C91F76, 0x190A63A04EA3328D },
     { 0x89B72B86E236BD69, 0x07E855662A7C6E47, 0xACAA4F819886D6C3, 0x71388E20A622A550 },
-    { 0xB0994C13A03328BB, 0x1DD250334513CA1B, 0x6CDB5C760C2E911E, 0x2DF54A039F65C19E },
+    { 0x0994C13A03328BB8, 0x1DD250334513CA1B, 0x6CDB5C760C2E911E, 0x2DF54A039F65C19E },
     },
     // 53B
     {
@@ -1247,7 +1247,7 @@ static const DuifPoint precomp_B[33] =
     {
     { 0xAEF2A8387C89D466, 0xBE8E8B3D95867AB0, 0xED14AB5B48756A44, 0x096049E76DC00F6C },
     { 0x3ED46F06317AE957, 0x4C7E1ED258073DCD, 0x3EF5B56D06D6B870, 0x46DA5C28DCA81C62 },
-    { 0x87E0A3FC9845C0C7, 0x834B4ED0508D7188, 0x6773AAB96D63EBFE, 0x59D543CCE331AE73 },
+    { 0x7E0A3FC9845C0C7E, 0x834B4ED0508D7188, 0x6773AAB96D63EBFE, 0x59D543CCE331AE73 },
     },
     // 61B
     {

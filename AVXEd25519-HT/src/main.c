@@ -221,30 +221,22 @@ void timing_fp_arith()
 
 void timing_table_query()
 {
-    ProPoint p, q, h;
-    __m256i t[NWORDS], s[NWORDS];
-    int i, seed;
+    ProPoint p, a, multiples[8], jsf_table[5], naf_table[9];
+    __m256i t[8];
+    int i;
+    srand((int) time(NULL));
+    int pos = rand() % 32;
+    __m256i b = VSET164(1 + 2 * (rand() % 4));
+    __m256i digit = VSET164(1 + rand() % 4);
 
-    // initialize random generator
-    seed = (int) time(NULL);
-    srand(seed);
-    int pos = 1 + rand() % 31;
-    uint32_t index = 1 + rand()% 7;
-    __m256i b = VSET64(index, index, index, index);
-    // randomize the input
-    for (i = 0; i < NWORDS; i++) {
-        t[i]   = VSET64(mpi29_rand32(), mpi29_rand32(), mpi29_rand32(), mpi29_rand32());
-        s[i]   = VSET64(mpi29_rand32(), mpi29_rand32(), mpi29_rand32(), mpi29_rand32());
-        p.x[i] = VSET64(mpi29_rand32(), mpi29_rand32(), mpi29_rand32(), mpi29_rand32());
-        p.y[i] = VSET64(mpi29_rand32(), mpi29_rand32(), mpi29_rand32(), mpi29_rand32());
-        p.z[i] = VSET64(mpi29_rand32(), mpi29_rand32(), mpi29_rand32(), mpi29_rand32());
-        q.x[i] = VSET64(mpi29_rand32(), mpi29_rand32(), mpi29_rand32(), mpi29_rand32());
-        q.y[i] = VSET64(mpi29_rand32(), mpi29_rand32(), mpi29_rand32(), mpi29_rand32());
-        q.z[i] = VSET64(mpi29_rand32(), mpi29_rand32(), mpi29_rand32(), mpi29_rand32());
-        h.x[i] = VSET64(mpi29_rand32(), mpi29_rand32(), mpi29_rand32(), mpi29_rand32());
-        h.y[i] = VSET64(mpi29_rand32(), mpi29_rand32(), mpi29_rand32(), mpi29_rand32());
-        h.z[i] = VSET64(mpi29_rand32(), mpi29_rand32(), mpi29_rand32(), mpi29_rand32());
-    }
+    // Each query needs a complete table with its own digit range.
+    for (i = 0; i < 8; i++)
+        t[i] = VSET64(mpi29_rand32(), mpi29_rand32(), mpi29_rand32(), mpi29_rand32());
+    ted_mul_fixbase(&a, t);
+    compute_proT(multiples, &a);
+    compute_duifT(jsf_table, multiples);
+    compute_table_A(multiples, &a);
+    compute_duiftable_A(naf_table, multiples);
     // benchmark part
     unsigned long long start_cycles, end_cycles, diff_cycles;
     int iterations = 10000;
@@ -262,11 +254,11 @@ void timing_table_query()
     printf("* Batched table query in sep method: %lld\n", diff_cycles);
 
     // load cache
-    for (i = 0; i < iterations; i++) jsf_query(&p, &q, b);
+    for (i = 0; i < iterations; i++) jsf_query(&p, jsf_table, digit);
     start_cycles = read_tsc();
     for (i = 0; i < iterations; i++)
     {
-        jsf_query(&p, &q, b);
+        jsf_query(&p, jsf_table, digit);
         p.x[2] = VXOR(p.z[2], p.y[2]);
     }
     end_cycles = read_tsc();
@@ -286,11 +278,11 @@ void timing_table_query()
     printf("* Batched table query B (fixed point) in NAF method: %lld\n", diff_cycles);
 
     // load cache
-    for (i = 0; i < iterations; i++) table_query_wA(&p, &q, b);
+    for (i = 0; i < iterations; i++) table_query_wA(&p, naf_table, b);
     start_cycles = read_tsc();
     for (i = 0; i < iterations; i++)
     {
-        table_query_wA(&p, &q, b);
+        table_query_wA(&p, naf_table, b);
         p.x[2] = VXOR(p.z[2], p.y[2]);
     }
     end_cycles = read_tsc();
@@ -408,6 +400,12 @@ void timing_point_arith()
         diff_cycles = (end_cycles-start_cycles)/(10*iterations);
         printf("* 4-Way Point doubling: %lld\n", diff_cycles);
 
+
+        // Benchmark DSM with a curve point and scalars below 2^252 < L.
+        // The preceding point benchmarks overwrite p.
+        ted_mul_fixbase(&p, t);
+        s[7] = VAND(s[7], VSET164(0x0FFFFFFFU));
+        t[7] = VAND(t[7], VSET164(0x0FFFFFFFU));
 
         // load cache
         for (i = 0; i < iterations; i++) ted_sep_double_scalar_mul(&h, &p, s, t);

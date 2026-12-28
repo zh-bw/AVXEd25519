@@ -27,6 +27,16 @@ typedef struct affine_point
 } AffPoint;
 
 
+// Keep the standalone multipliers' historical pruning separate from verification.
+static inline void prune_scalar(__m256i out[8], const __m256i in[8])
+{
+    for (int i = 0; i < 8; i++) out[i] = in[i];
+    out[0] = VAND(out[0], VSET164(0xFFFFFFF8U));
+    out[7] = VOR(VAND(out[7], VSET164(0x7FFFFFFFU)), VSET164(0x40000000U));
+}
+
+// Compute the x-coordinates of [k]P and [k+1]P for a supplied 255-bit scalar.
+void mon_ladder(ProPoint *q1, ProPoint *q2, const __m256i *k, const __m256i *x);
 void mon_ladder_step(ProPoint *p, ProPoint *q, const __m256i *xd);
 void mon_mul_varbase(ProPoint *q1, ProPoint *q2, const __m256i *k, const __m256i *x);
 #endif

@@ -43,7 +43,8 @@ void JSF(JSFResult *r, const uint32_t *a, const uint32_t *b)
         k1[i] = b[i];
     }
 
-    while (!is_zero(k0) || !is_zero(k1) || d[0] > 0 || d[1] > 0){
+    // Verification inputs fit in 255 bits plus at most one carry digit.
+    while (r->length < 256 && (!is_zero(k0) || !is_zero(k1) || d[0] || d[1])) {
         l[0] = d[0] + k0[0];
         l[1] = d[1] + k1[0];
         for (i = 0; i < 2; i++) {
@@ -83,7 +84,8 @@ void JSF(JSFResult *r, const uint32_t *a, const uint32_t *b)
 
 void JSF_conv(JSFResult_avx2 *r, const __m256i *s, const __m256i *h)
 {
-    JSFResult r1, r2, r3, r4;
+    // A lane may finish before its neighbors. Its remaining digits must be zero.
+    JSFResult r1 = {0}, r2 = {0}, r3 = {0}, r4 = {0};
     uint32_t s1[8], s2[8], s3[8], s4[8], h1[8], h2[8], h3[8], h4[8];
     int i;
     
@@ -103,11 +105,14 @@ void JSF_conv(JSFResult_avx2 *r, const __m256i *s, const __m256i *h)
     JSF(&r1, s1, h1); JSF(&r2, s2, h2);
     JSF(&r3, s3, h3); JSF(&r4, s4, h4);
 
-    for (i = 0; i < 256; i++)
+    r->length = r1.length;
+    if (r2.length > r->length) r->length = r2.length;
+    if (r3.length > r->length) r->length = r3.length;
+    if (r4.length > r->length) r->length = r4.length;
+
+    for (i = 0; i < r->length; i++)
     {
         r->k0[i] = VSET64(r4.k0[i], r3.k0[i], r2.k0[i], r1.k0[i]);
         r->k1[i] = VSET64(r4.k1[i], r3.k1[i], r2.k1[i], r1.k1[i]);
     }
-
-    r->length = 254; //wrost case
 }
